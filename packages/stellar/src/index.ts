@@ -1,5 +1,6 @@
 export * from "./asset";
 export * from "./normalize";
+export * from "./refund-destination";
 export * from "./horizon-client";
 export * from "./horizon-lookup";
 export * from "./horizon-retry";

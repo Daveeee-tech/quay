@@ -1,6 +1,13 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { NOOP_LOGGER, type Logger, type Refund } from "@checkout/core";
-import type { HorizonLookup, HorizonPayment, HorizonTransaction, StellarConfig } from "@checkout/stellar";
+import {
+  createHorizonLookup,
+  type HorizonPayment,
+  type HorizonTransaction,
+  type RefundHorizonLookup,
+  type StellarConfig,
+} from "@checkout/stellar";
+import { readFileSync } from "node:fs";
 import { DisabledOffRamp } from "@checkout/offramp";
 import { LinkService } from "../src/services/link-service";
 import { startRefundPoller } from "../src/worker/watcher-loop";
@@ -32,7 +39,7 @@ const SUCCESS: HorizonTransaction = {
   successful: true,
   memoType: null,
   memo: null,
-  resultCode: "tx_success",
+  resultCode: null,
 };
 
 function payment(over: Partial<HorizonPayment> = {}): HorizonPayment {
@@ -53,6 +60,7 @@ function refund(over: Partial<Refund> = {}): Refund {
     amount: "5",
     asset: USDC,
     status: "submitted",
+    unsignedTxHash: HASH,
     txHash: HASH,
     failureReason: null,
     createdAt: 1_000,
@@ -62,7 +70,9 @@ function refund(over: Partial<Refund> = {}): Refund {
 }
 
 /** Horizon stub: one transaction, one set of payments, optional gate. */
-class ScriptedHorizon implements HorizonLookup {
+class ScriptedHorizon implements RefundHorizonLookup {
+  /** Close time of the newest ledger this Horizon has read; far ahead unless set. */
+  latestLedger = Number.MAX_SAFE_INTEGER;
   txCalls = 0;
   paymentCalls = 0;
   private release!: () => void;
@@ -88,12 +98,16 @@ class ScriptedHorizon implements HorizonLookup {
     return this.payments;
   }
 
+  async latestLedgerClosedAt(): Promise<number> {
+    return this.latestLedger;
+  }
+
   open(): void {
     this.release();
   }
 }
 
-function makeService(horizon: HorizonLookup, refunds = new FakeRefundRepository()) {
+function makeService(horizon: RefundHorizonLookup, refunds = new FakeRefundRepository()) {
   const service = new LinkService({
     links: new FakeLinkRepository(),
     sellers: {
@@ -162,10 +176,9 @@ describe("LinkService.pollRefunds (issue #538)", () => {
   });
 
   it("confirms a refund to a muxed account when the muxed id matches", async () => {
+    // Horizon's shape: `to` is the G-address, the M-address is beside it.
     const muxed = "MA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
-    const horizon = new ScriptedHorizon(SUCCESS, [
-      payment({ to: muxed, toMuxed: BUYER, toMuxedId: "42" }),
-    ]);
+    const horizon = new ScriptedHorizon(SUCCESS, [payment({ toMuxed: muxed, toMuxedId: "42" })]);
     const { service, refunds } = makeService(horizon);
     await refunds.create(refund({ destinationMuxedId: "42" }));
 
@@ -189,7 +202,7 @@ describe("LinkService.pollRefunds (issue #538)", () => {
 
   it("fails a transaction that is on the ledger with successful: false, keeping the result code", async () => {
     const horizon = new ScriptedHorizon(
-      { successful: false, memoType: null, memo: null, resultCode: "tx_failed" },
+      { successful: false, memoType: null, memo: null, resultCode: "op_underfunded" },
       [],
     );
     const { service, refunds } = makeService(horizon);
@@ -199,7 +212,7 @@ describe("LinkService.pollRefunds (issue #538)", () => {
 
     expect(await refunds.findById("rfd_1")).toMatchObject({
       status: "failed",
-      failureReason: "tx_failed",
+      failureReason: "op_underfunded",
     });
   });
 
@@ -302,6 +315,123 @@ describe("LinkService.pollRefunds (issue #538)", () => {
     // The second tick skipped the in-flight refund rather than looking it up.
     expect(horizon.txCalls).toBe(1);
     expect(await refunds.findById("rfd_1")).toMatchObject({ status: "confirmed" });
+  });
+});
+
+describe("pollRefunds releases an amount only on evidence (review of #613)", () => {
+  const TEN_MINUTES = 10 * 60_000;
+
+  it("keeps a 404 refund submitted while Horizon has not read past its time bounds", async () => {
+    const horizon = new ScriptedHorizon(null);
+    const { service, refunds } = makeService(horizon);
+    const createdAt = Date.now() - 2 * TEN_MINUTES;
+    await refunds.create(refund({ createdAt, updatedAt: createdAt }));
+
+    // Stuck at the moment the time bounds end: a ledger closing then could still hold it.
+    horizon.latestLedger = createdAt + 300_000;
+    await service.pollRefunds();
+    expect((await refunds.findById("rfd_1"))?.status).toBe("submitted");
+
+    horizon.latestLedger = createdAt + 305_000;
+    await service.pollRefunds();
+    expect(await refunds.findById("rfd_1")).toMatchObject({ status: "failed", failureReason: "not_found_on_ledger" });
+  });
+
+  it("keeps a successful refund whose payments Horizon does not list yet", async () => {
+    const { service, refunds } = makeService(new ScriptedHorizon(SUCCESS, []));
+    await refunds.create(refund());
+
+    await service.pollRefunds();
+
+    expect((await refunds.findById("rfd_1"))?.status).toBe("submitted");
+  });
+
+  it("fails a muxed payment under another id, or a muxed payment for a plain refund", async () => {
+    for (const [over, paid] of [
+      [{ destinationMuxedId: "42" }, payment({ toMuxedId: "43" })],
+      [{ destinationMuxedId: "42" }, payment()],
+      [{}, payment({ toMuxedId: "42" })],
+    ] as [Partial<Refund>, HorizonPayment][]) {
+      const { service, refunds } = makeService(new ScriptedHorizon(SUCCESS, [paid]));
+      await refunds.create(refund(over));
+      await service.pollRefunds({ logger: recordingLogger().logger });
+      expect(await refunds.findById("rfd_1")).toMatchObject({ status: "failed", failureReason: "ledger_mismatch" });
+    }
+  });
+
+  it("releases unsigned refunds whose time bounds have passed, and leaves fresh ones", async () => {
+    const { service, refunds } = makeService(new ScriptedHorizon(null));
+    await refunds.create(refund({ id: "rfd_old", status: "prepared", txHash: null, createdAt: Date.now() - 301_000 }));
+    await refunds.create(
+      refund({ id: "rfd_new", status: "prepared", txHash: null, unsignedTxHash: "c".repeat(64), createdAt: Date.now() }),
+    );
+
+    await service.pollRefunds();
+
+    expect(await refunds.findById("rfd_old")).toMatchObject({ status: "failed", failureReason: "expired_unsigned" });
+    expect((await refunds.findById("rfd_new"))?.status).toBe("prepared");
+  });
+});
+
+// The real lookup over responses recorded from testnet, so the comparison is
+// held to Horizon's own encodings.
+describe("pollRefunds against recorded testnet transactions", () => {
+  function recorded(name: string) {
+    const read = (file: string) =>
+      JSON.parse(
+        readFileSync(
+          new URL(`../../../packages/stellar/test/fixtures/horizon-${file}.json`, import.meta.url),
+          "utf8",
+        ),
+      );
+    const tx = read(`${name}-tx`);
+    const payments = read(`${name}-payments`);
+    const record = payments._embedded.records[0];
+    const horizon = createHorizonLookup("https://horizon.example", (async (url: string | URL) =>
+      Response.json(String(url).includes("/payments") ? payments : tx)) as unknown as typeof fetch);
+    const row = refund({
+      txHash: tx.hash,
+      unsignedTxHash: tx.hash,
+      destination: record.to,
+      destinationMuxedId: record.to_muxed_id ?? null,
+      amount: record.amount,
+      asset:
+        record.asset_type === "native"
+          ? { code: "XLM", issuer: null }
+          : { code: record.asset_code, issuer: record.asset_issuer },
+      // Stored the way prepare stores it: a hash memo as hex, not base64.
+      memo:
+        tx.memo_type === "none"
+          ? null
+          : tx.memo_type === "hash"
+            ? Buffer.from(tx.memo, "base64").toString("hex")
+            : tx.memo,
+      memoType: tx.memo_type === "none" ? null : tx.memo_type,
+    });
+    return { horizon, row };
+  }
+
+  async function settle(horizon: RefundHorizonLookup, row: Refund) {
+    const { service, refunds } = makeService(horizon);
+    await refunds.create(row);
+    await service.pollRefunds({ logger: recordingLogger().logger });
+    return refunds.findById(row.id);
+  }
+
+  it.each(["muxed", "hash", "id", "text"])("confirms the %s transaction", async (name) => {
+    const { horizon, row } = recorded(name);
+    expect(await settle(horizon, row)).toMatchObject({ status: "confirmed", failureReason: null });
+  });
+
+  it.each(["hash", "id", "text"])("fails the %s transaction when the stored memo differs", async (name) => {
+    const { horizon, row } = recorded(name);
+    const other = { hash: "0".repeat(64), id: "1", text: "other" }[name]!;
+    expect(await settle(horizon, { ...row, memo: other })).toMatchObject({ failureReason: "ledger_mismatch" });
+  });
+
+  it("fails the failed transaction with its result code", async () => {
+    const { horizon, row } = recorded("failed");
+    expect(await settle(horizon, row)).toMatchObject({ status: "failed", failureReason: "op_no_destination" });
   });
 });
 

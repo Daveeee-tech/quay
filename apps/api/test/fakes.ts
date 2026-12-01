@@ -531,24 +531,19 @@ export class FakeRefundRepository implements RefundRepository {
     return { ...next, asset: { ...next.asset } };
   }
 
-  /** The same conditional move as the table (issue #538); nothing is awaited
-   *  between the status check and the write, so two callers cannot interleave. */
+  /** The same conditional write as the table's. Nothing is awaited between the
+   *  status check and the write. */
   async transition(
     id: string,
     from: RefundStatus,
     to: RefundStatus,
-    patch: { failureReason?: string | null } = {},
+    patch: Pick<RefundPatch, "txHash" | "failureReason"> = {},
   ): Promise<boolean> {
     assertRefundTransition(from, to);
     const r = this.byId.get(id);
     if (!r || r.status !== from) return false;
-    const next: Refund = {
-      ...r,
-      status: to,
-      failureReason: patch.failureReason ?? null,
-      updatedAt: Date.now(),
-    };
-    this.byId.set(id, next);
+    if (patch.txHash !== undefined) this.assertTxHashFree(id, patch.txHash);
+    this.byId.set(id, { ...r, ...patch, status: to, updatedAt: Date.now() });
     return true;
   }
 }

@@ -1,3 +1,4 @@
+import { xdr } from "@stellar/stellar-sdk";
 import type { AssetRef } from "@checkout/core";
 
 /**
@@ -12,21 +13,31 @@ import type { AssetRef } from "@checkout/core";
 
 export interface HorizonTransaction {
   successful: boolean;
+  /** Horizon's `memo_type`; null when it is "none". */
   memoType: string | null;
+  /** As Horizon writes it: text as is, an id in decimal, a hash in base64. */
   memo: string | null;
-  /** Horizon's `result_code` (for example "tx_failed"); null when absent. */
+  /** The exact bytes of a text memo, base64 (`memo_bytes`). */
+  memoBytes?: string;
+  /**
+   * Why a failed transaction failed, in Horizon's result-code spelling, decoded
+   * from `result_xdr` (a transaction record has no result-code field): the
+   * failing operation's code ("op_underfunded"), else the transaction's
+   * ("tx_bad_auth"). Null when it succeeded or the XDR cannot be read.
+   */
   resultCode: string | null;
 }
 
 export interface HorizonPayment {
   from: string;
+  /** Always the G-address, also when the payment went to a muxed account. */
   to: string;
   amount: string;
   asset: AssetRef;
-  /** The G-address behind `to` when this paid a muxed account; omitted otherwise. */
-  toMuxed?: string | null;
-  /** The muxed id (as a string) when this paid a muxed account; omitted otherwise. */
-  toMuxedId?: string | null;
+  /** The M-address (`to_muxed`), only when a muxed account was paid. */
+  toMuxed?: string;
+  /** Its id (`to_muxed_id`), a uint64 as a string. */
+  toMuxedId?: string;
 }
 
 /** Narrow Horizon read surface; stubbed in tests. */
@@ -36,7 +47,47 @@ export interface HorizonLookup {
   getPayments(hash: string): Promise<HorizonPayment[]>;
 }
 
+/** What refund confirmation needs on top: how far this Horizon has read the ledger. */
+export interface RefundHorizonLookup extends HorizonLookup {
+  /** Close time (epoch ms) of the newest ledger Horizon has ingested. */
+  latestLedgerClosedAt(): Promise<number>;
+}
+
 const HASH_RE = /^[0-9a-f]{64}$/;
+
+/** "txBadSeq" -> "tx_bad_seq"; "paymentNoTrust" (prefix "payment") -> "op_no_trust". */
+function resultName(name: string, prefix: string, replacement: string): string {
+  const rest = name.startsWith(prefix) ? name.slice(prefix.length) : name;
+  return `${replacement}_${rest.replace(/[A-Z]/g, (c, i: number) => `${i > 0 ? "_" : ""}${c.toLowerCase()}`)}`;
+}
+
+/** The result code of a failed transaction, from its `result_xdr`. */
+export function resultCodeFromXdr(resultXdr: string): string | null {
+  try {
+    let result: xdr.TransactionResultResult | xdr.InnerTransactionResultResult = xdr.TransactionResult.fromXDR(
+      resultXdr,
+      "base64",
+    ).result();
+    // A fee bump reports the real outcome on the transaction it wrapped.
+    if (result.switch().name.startsWith("txFeeBumpInner")) {
+      result = (result as xdr.TransactionResultResult).innerResultPair().result().result();
+    }
+    const code = result.switch().name;
+    if (code === "txSuccess") return null;
+    if (code === "txFailed") {
+      for (const op of result.results()) {
+        // A failure before the operation ran: opBadAuth, opNoAccount, ...
+        if (op.switch().name !== "opInner") return resultName(op.switch().name, "op", "op");
+        const type = op.tr().switch().name; // "payment", "pathPaymentStrictReceive", ...
+        const outcome = (op.tr().value() as { switch(): { name: string } }).switch().name;
+        if (!outcome.endsWith("Success")) return resultName(outcome, type, "op");
+      }
+    }
+    return resultName(code, "tx", "tx");
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Horizon over plain `fetch`. Read-only.
@@ -48,7 +99,7 @@ export function createHorizonLookup(
   horizonUrl: string,
   fetchImpl: typeof fetch = fetch,
   timeoutMs = 10_000,
-): HorizonLookup {
+): RefundHorizonLookup {
   const base = horizonUrl.replace(/\/+$/, "");
 
   async function getJson(path: string): Promise<{ status: number; body: unknown }> {
@@ -70,13 +121,16 @@ export function createHorizonLookup(
         successful?: boolean;
         memo_type?: string;
         memo?: string;
-        result_code?: string;
+        memo_bytes?: string;
+        result_xdr?: string;
       };
+      const successful = t.successful === true;
       return {
-        successful: t.successful === true,
+        successful,
         memoType: t.memo_type && t.memo_type !== "none" ? t.memo_type : null,
         memo: typeof t.memo === "string" ? t.memo : null,
-        resultCode: typeof t.result_code === "string" ? t.result_code : null,
+        ...(typeof t.memo_bytes === "string" ? { memoBytes: t.memo_bytes } : {}),
+        resultCode: !successful && typeof t.result_xdr === "string" ? resultCodeFromXdr(t.result_xdr) : null,
       };
     },
 
@@ -110,12 +164,19 @@ export function createHorizonLookup(
                 },
         };
         if (typeof r.to_muxed === "string") payment.toMuxed = r.to_muxed;
-        if (r.to_muxed_id !== undefined && r.to_muxed_id !== null) {
-          payment.toMuxedId = String(r.to_muxed_id);
-        }
+        if (typeof r.to_muxed_id === "string") payment.toMuxedId = r.to_muxed_id;
         out.push(payment);
       }
       return out;
+    },
+
+    async latestLedgerClosedAt() {
+      const { body } = await getJson("/ledgers?order=desc&limit=1");
+      const closedAt = (body as { _embedded?: { records?: Array<{ closed_at?: string }> } } | null)?._embedded
+        ?.records?.[0]?.closed_at;
+      const ms = closedAt ? Date.parse(closedAt) : Number.NaN;
+      if (!Number.isFinite(ms)) throw new Error("Horizon reported no ledger");
+      return ms;
     },
   };
 }
