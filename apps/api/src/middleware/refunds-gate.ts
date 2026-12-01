@@ -9,8 +9,9 @@ import type { MiddlewareHandler } from "hono";
  * `routes/links.ts`, it names a permanent property of the deployment, not a
  * transient upstream failure, so a client must not retry it.
  *
- * No refund route exists yet; 4.59 (prepare), 4.60 (submit) and the list route
- * mount this before doing any work, with `env.refundsEnabled`.
+ * The preflight route still uses the stand-in in `routes/links.ts`
+ * (TODO(8.29)). Refund routes should mount this before doing any work, with
+ * `env.refundsEnabled`.
  */
 export function refundsGate(enabled: boolean): MiddlewareHandler {
   return async (ctx, next) => {
