@@ -41,9 +41,10 @@ export const ALL_SCOPES = [
   "webhooks:manage",
   "api-keys:manage",
   "offramp:initiate",
-  // Sending a seller's money back to a buyer (issues 4.63, 4.60). Opt-in like
-  // offramp:initiate: the refund routes relay a transaction out of the
-  // seller's wallet. Sessions are granted every scope; an API key must opt in.
+  // Preparing and submitting a refund (issues 4.59, 4.60) and its preflight
+  // (4.63). It moves money
+  // out of the seller's wallet, so it is not in DEFAULT_SCOPES: sessions are
+  // granted every scope, an API key must opt in.
   "refunds:initiate",
 ] as const;
 

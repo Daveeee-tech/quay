@@ -1,7 +1,7 @@
 {
   "version": "6",
   "dialect": "sqlite",
-  "id": "ce5a5de8-0307-45ca-8b0d-f6ddb92bc0fc",
+  "id": "44a2dc9b-6e72-4f00-bef4-100cdcf8e063",
   "prevId": "a66f9a8e-1c1f-4a8a-9e66-4f6655060466",
   "tables": {
     "anchor_sessions": {
@@ -461,6 +461,13 @@
           "type": "text",
           "primaryKey": false,
           "notNull": true,
+          "autoincrement": false
+        },
+        "payer_muxed": {
+          "name": "payer_muxed",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false,
           "autoincrement": false
         },
         "amount": {
@@ -1446,13 +1453,6 @@
           "type": "text",
           "primaryKey": false,
           "notNull": true,
-          "autoincrement": false
-        },
-        "unsigned_tx_hash": {
-          "name": "unsigned_tx_hash",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false,
           "autoincrement": false
         },
         "tx_hash": {

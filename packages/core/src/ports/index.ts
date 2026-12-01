@@ -804,6 +804,9 @@ export interface LinkPaymentRecord {
   /** The chain's per-operation identifier (Horizon's `pagingToken`). */
   operationId: string;
   payer: string;
+  /** The payer's M-address when the payment was sent from one (issue 2.14);
+   *  `payer` is the G-address under it. Null or absent otherwise. */
+  payerMuxed?: string | null;
   amount: string;
   asset: AssetRef;
   /** Ledger sequence the payment settled in. */
@@ -860,12 +863,8 @@ export interface LinkRepository {
   listPaymentsForLink(linkId: string): Promise<LinkPaymentRecord[]>;
 }
 
-/** The fields of a refund that change after it is created (issue 4.58).
- *  `unsignedTxHash` is here because 4.59 stores the prepared transaction's hash
- *  after the row exists, and it is what 4.60 checks the signed XDR against. */
-export type RefundPatch = Partial<
-  Pick<Refund, "status" | "unsignedTxHash" | "txHash" | "failureReason">
->;
+/** The fields of a refund that change after it is created (issue 4.58). */
+export type RefundPatch = Partial<Pick<Refund, "status" | "txHash" | "failureReason">>;
 
 /**
  * Persistence for refunds (issue 4.58). Lists are newest first.
@@ -887,6 +886,19 @@ export interface RefundRepository {
   listByStatus(status: RefundStatus): Promise<Refund[]>;
   /** Applies the patch and bumps `updatedAt`; returns the updated refund, or null if unknown. */
   update(id: string, patch: RefundPatch): Promise<Refund | null>;
+  /**
+   * Atomically moves a refund from `from` to `to` and applies the patch, but
+   * only while its stored status is still `from`. Returns false when it had
+   * already moved (or is unknown), so two writers that read the same row, an
+   * expiry and a submit for example, cannot overwrite each other. Throws on a
+   * transition the refund state machine does not allow.
+   */
+  transition(
+    id: string,
+    from: RefundStatus,
+    to: RefundStatus,
+    patch?: Pick<RefundPatch, "txHash" | "failureReason">,
+  ): Promise<boolean>;
 }
 
 /**

@@ -223,12 +223,13 @@ const walletSubmissionsTotal = registry.counter(
   ["outcome"], // submitted | invalid_xdr | rejected
 );
 
-/** Refund relay attempts (issue 4.60) by outcome. `mismatch` is the one to
- *  watch: it counts a signed XDR that was not the transaction 4.59 prepared. */
+/** Refund relay attempts (issue 4.60) by outcome. `mismatch` counts a signed
+ *  XDR that was not the transaction 4.59 prepared; `unknown` counts submits
+ *  Horizon gave no definite answer to. */
 const refundSubmissionsTotal = registry.counter(
   "refund_submissions_total",
   "Seller wallet refund transaction relay attempts by outcome.",
-  ["outcome"], // submitted | replayed | invalid_xdr | mismatch | expired | rejected
+  ["outcome"], // submitted | replayed | unknown | invalid_xdr | mismatch | expired | rejected
 );
 
 const webhookAttemptsTotal = registry.counter(
