@@ -3,9 +3,9 @@
     "api": {
       "consecutiveFailures": 1,
       "lastStatus": "down",
-      "lastCheckedAt": "2026-12-04T17:52:54.897Z",
+      "lastCheckedAt": "2026-12-05T00:27:42.593Z",
       "today": {
-        "date": "2026-12-04",
+        "date": "2026-12-05",
         "up": 0,
         "down": 1
       },
@@ -126,9 +126,9 @@
     "web": {
       "consecutiveFailures": 0,
       "lastStatus": "up",
-      "lastCheckedAt": "2026-12-04T17:52:54.991Z",
+      "lastCheckedAt": "2026-12-05T00:27:42.650Z",
       "today": {
-        "date": "2026-12-04",
+        "date": "2026-12-05",
         "up": 1,
         "down": 0
       },
